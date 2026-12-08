@@ -1,4 +1,4 @@
-# 3DeepVOG (v2.0.0)
+# 3DeepVOG (v2.1.0)
 
 **3DeepVOG** is an open-source deep learning framework for real-time 3D monocular eye tracking, estimating horizontal, vertical, and torsional eye movements from standard video-oculography (VOG) recordings. The system is designed for clinical and research applications, providing accurate and robust eye-movement quantification under diverse imaging conditions.
 
@@ -39,6 +39,40 @@ https://doi.org/10.1159/000549948
 - Robust to low-light & noisy video  
 - Validated against the clinical gold-standard VOG system  
 - Open-source & extensible  
+
+---
+
+## What's new in v2.1.0
+
+The previous release, v2.0.0, stays available on the branch [`legacy-v2.0.0`](https://github.com/DSGZ-MotionLab/3DeepVOG/tree/legacy-v2.0.0).
+
+Same inputs, same options, same models and the same gaze / torsion results as v2.0.0; it is faster, writes readable
+result tables, and detects blinks correctly.
+
+**About 2x faster.** Predict mode on the patient sample video (11,054 frames, 188x120, RTX 4090, default settings):
+
+| Analysis | v2.0.0 | v2.1.0 |
+|---|---|---|
+| gaze | 352 fps | ~680 fps |
+| gaze + torsion | 220 fps | ~495 fps |
+| gaze + torsion + segmentation and fitting videos | 82 fps | ~290 fps |
+
+Ellipses and gaze are identical to v2.0.0 (confidences within 2e-7) and both videos are pixel-identical. Optional
+`inference_precision="fp16"` runs the network about 2x faster (~15 % end to end), but moves the iris ellipses by up
+to ~1 px.
+
+**Readable results.** Every predict run now also writes `results.csv` (one row per frame: valid, blink, gaze angles,
+pupil diameter, torsion), `blinks.csv` (one row per blink) and `summary.json` (blink rate, valid fraction); see
+[Output Structure](#output-structure).
+
+**Blink detection.** The per-frame `blink` flag of v2.0.0 was not a blink detector (it fired on partial lid cover and
+missed fully closed eyes). Blinks are now detected as events, see [Blinks](#blinks).
+
+**Fixes.**
+- `run_3deepvog(mode="fit")` / `mode="predict"` failed (undefined `args`).
+- The fitting video lost its last frames.
+- The first usable frame of every video was computed before the fitted eyeball model was loaded (one outlier frame).
+- `fit` with `max_frame` shorter than the video did not save the eyeball model.
 
 ---
 
@@ -93,21 +127,52 @@ This typically improves eyeball fitting and gaze estimation accuracy.
 - torsion_tracking_flag  # estimate torsional eye movements
 - seg_video_flag         # visualize segmentation video
 - fit_video_flag         # visualize eyeball fitting (slower)
+- inference_precision    # "fp32" (default, same arithmetic as before) or "fp16" (network ~2x faster, but the iris
+                         # ellipses move by up to ~1 px, which the torsion follows; ~15 % faster end to end)
 
 ## Output Structure
 ```bash
-log/
+log/                          # next to the video, or args['log_dir']
 ├── fit/
-│   ├── ellipse.pkl
-│   └── model_params.json
+│   ├── ellipses.pkl          # per-frame ellipses of the calibration pass
+│   └── model_params.json     # fitted eyeball model
 └── predict/
-    ├── ellipse.pkl
-    ├── gaze.pkl
-    ├── torsion.pkl
-    └── model_params.json
+    ├── results.csv           # one row per frame: valid, blink, blink_score, gaze, pupil, torsion  <- start here
+    ├── blinks.csv            # one row per blink: start/end frame and time, duration, depth, complete
+    ├── summary.json          # frames, valid fraction, blinks and complete blinks per minute
+    ├── ellipses.pkl          # every per-frame ellipse value (raw)
+    ├── gaze.pkl              # every per-frame gaze value (raw)
+    ├── torsion.pkl           # per-frame torsion (raw)                (torsion_tracking_flag)
+    ├── seg_overlay.mp4       # segmentation video                     (seg_video_flag)
+    └── fitted_overlay.mp4    # eyeball-model video                    (fit_video_flag)
 ```
-You can see how to analyze the processed data (extract gaze information and visualization) under: data_analysis_test.ipynb
-    
+`results.csv` columns: `frame`, `time_s`, `valid` (1 = gaze and pupil usable), `blink` (1 = inside a blink),
+`blink_score` (0 = eye open ... 1 = iris fully covered by the lid), `tracking_lost` (1 = closed / lost for > 1 s),
+`hor_deg`, `ver_deg`, `pupil_diameter_mm` (empty where `valid` = 0), `torsion_deg`.
+You can see how to analyze the raw data (extract gaze information and visualization) under: data_analysis_test.ipynb
+
+## Blinks
+A blink is a short dip of the visible iris during which the lid covers the pupil (`threedeepvog/utils/blink.py`):
+- `blink_score` = 1 - visible iris area / open-eye iris area (running median of the open-eye frames over 3 s):
+  0 = eye open, 1 = iris fully covered.
+- An event starts when `blink_score` exceeds 0.08 and ends when it falls back; gaps up to 60 ms are merged.
+- It counts as a blink when it is deeper than the signal's own noise, the lid reaches the pupil at some point
+  (`lid_overlap` in `ellipses.pkl` < 0.97, or no pupil found), and it lasts 80 ms to 1 s. Longer closures are
+  `tracking_lost`. A dip with the pupil fully visible is a gaze shift (iris partly behind the lids), not a blink.
+- `complete` in `blinks.csv`: the lid hid at least half of the iris (`blink_complete`, 0.5); the others are partial
+  blinks. `summary.json` reports both rates.
+
+The per-frame lid-overlap flag that v2.0.0 wrote as `blink` (it masks gaze and torsion; it is not a blink detector) is
+kept in `ellipses.pkl` as `blink_raw`.
+Options: `blink_min_depth`, `blink_depth_sigma`, `blink_lid_max`, `blink_complete`, `blink_gap_ms`, `blink_min_ms`,
+`blink_max_ms`, `blink_baseline_s`.
+
+## Speed
+What makes v2.1.0 faster (no change to the method): a video-reader thread decodes ahead, the MONAI transform chain
+around the network is plain tensor code, one GPU transfer per batch replaces a GPU sync per frame, pye3d skips its
+model-estimation bookkeeping while the eyeball model is frozen, CLAHE of the torsion polar maps is one histogram per
+batch instead of one per tile, and the overlays are drawn and written per batch.
+
 ## License
 This project is licensed under the Apache License Version 2.0.
 

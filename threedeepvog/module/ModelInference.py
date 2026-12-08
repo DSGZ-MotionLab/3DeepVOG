@@ -20,7 +20,9 @@ class ModelInference(threading.Thread):
                                     video_height=args['vid_h'],
                                     device=args['device'], 
                                     ff_model_weights= args['segmentation_model_weights_path'],
-                                    model=args['segmentation_model'])
+                                    model=args['segmentation_model'],
+                                    fast_inference=args.get('fast_inference', True),
+                                    inference_precision=args.get('inference_precision', 'fp32'))
         self.params['segmentation_model'] = self.model.model    #if this param is not defined in the main
         self.elapsed_time = 0
 

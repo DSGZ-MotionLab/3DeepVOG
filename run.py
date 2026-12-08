@@ -12,7 +12,7 @@ Features:
 
 Author: Jingkang Zhao
 Date: 23/Jan/2026
-Version: 2.0.0
+Version: 2.1.0
 
 TODO:
 - CLI interface with argparse (in progress)

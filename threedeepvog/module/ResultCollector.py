@@ -43,6 +43,14 @@ class DiskWriter(threading.Thread):
     def _atomic_pickle(obj, path: Path):
         tmp = path.with_suffix(path.suffix + ".tmp")
         pd.to_pickle(obj, tmp)
+        # On Windows a scanner / indexer can hold the fresh file for a moment: os.replace then raises
+        # PermissionError [WinError 5], which used to kill the writer thread and silently drop chunks.
+        for attempt in range(60):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                time.sleep(0.05 * min(attempt + 1, 10))
         tmp.replace(path)
 
     def push(self, kind, payload):
@@ -173,6 +181,8 @@ class OverlayWriter(threading.Thread):
         Handles tensors, grayscale masks, and (B,W,H,C) layout.
         """
         seg = seg.detach().cpu().numpy() if isinstance(seg, torch.Tensor) else np.asarray(seg)
+        if seg.ndim == 3 and seg.dtype == bool and seg.shape[1:] == (self.H, self.W):
+            return seg   # boolean (B,H,W) mask: expanded to the magenta overlay directly in _seg_to_overlay_bgr
         if seg.ndim == 3: seg = seg[..., None]
         if seg.shape[-1] == 1: seg = np.repeat(seg, 3, axis=-1)
         # (B,W,H,C) -> (B,H,W,C)
@@ -185,6 +195,11 @@ class OverlayWriter(threading.Thread):
         Convert seg array to a visible overlay in BGR.
         If grayscale mask -> magenta overlay.
         """
+        if seg_bhwc.ndim == 3:   # boolean (B,H,W) mask -> magenta (B,H,W,3)
+            w = seg_bhwc.astype(np.uint8) * 255
+            ov = np.zeros((*w.shape, 3), np.uint8)
+            ov[..., 0] = w; ov[..., 2] = w
+            return ov
         # simple magenta if grayscale mask
         is_gray = np.all(seg_bhwc[...,0] == seg_bhwc[...,1]) and np.all(seg_bhwc[...,1] == seg_bhwc[...,2])
         if is_gray:
@@ -217,9 +232,11 @@ class OverlayWriter(threading.Thread):
 
         overlay = self._seg_to_overlay_bgr(seg)
         B = min(frames_bgr.shape[0], overlay.shape[0])
-        for i in range(B):
-            out = cv2.addWeighted(overlay[i], self.alpha, frames_bgr[i], 1.0-self.alpha, 0)
-            self.writer.writeFrame(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+        # whole batch at once: addWeighted is elementwise, BGR->RGB is a channel flip, and the writer takes (B,H,W,3)
+        ov = np.ascontiguousarray(overlay[:B]).reshape(B * self.H, self.W, 3)
+        fr = np.ascontiguousarray(frames_bgr[:B]).reshape(B * self.H, self.W, 3)
+        out = cv2.addWeighted(ov, self.alpha, fr, 1.0 - self.alpha, 0).reshape(B, self.H, self.W, 3)
+        self.writer.writeFrame(np.ascontiguousarray(out[..., ::-1]))
 
     def run(self):
         """
@@ -295,18 +312,17 @@ class FitVideoWriter(threading.Thread):
             if frames.ndim == 2 or frames.ndim == 3:
                 frames = frames[None, ...]  # -> (1, ...)
 
-            for i in range(frames.shape[0]):
-                f = frames[i]
-                if f.ndim == 2:
-                    rgb = cv2.cvtColor(f.astype(np.uint8), cv2.COLOR_GRAY2RGB)
-                else:
-                    # assume BGR
-                    rgb = cv2.cvtColor(f.astype(np.uint8), cv2.COLOR_BGR2RGB)
+            # whole batch at once (channel flip / gray replication instead of a cvtColor per frame)
+            frames = frames.astype(np.uint8)
+            if frames.ndim == 3:                       # (B,H,W) gray -> RGB
+                rgb = np.repeat(frames[..., None], 3, axis=-1)
+            else:                                      # assume BGR -> RGB
+                rgb = np.ascontiguousarray(frames[..., ::-1])
 
-                if (rgb.shape[1], rgb.shape[0]) != (self.W, self.H):
-                    rgb = cv2.resize(rgb, (self.W, self.H), interpolation=cv2.INTER_AREA)
+            if (rgb.shape[2], rgb.shape[1]) != (self.W, self.H):
+                rgb = np.stack([cv2.resize(r, (self.W, self.H), interpolation=cv2.INTER_AREA) for r in rgb])
 
-                self.writer.writeFrame(rgb)
+            self.writer.writeFrame(rgb)
 
         if self.writer is not None:
             self.writer.close()
@@ -335,8 +351,9 @@ class ResultRouter(threading.Thread):
         self._NO_ITEM = object()
 
     def _try_get(self, q):
+        # non-blocking: a 10 ms wait per empty queue made one pass over the 6 queues take up to 60 ms
         try:
-            return q.get(timeout=self._timeout)
+            return q.get_nowait()
         except queue.Empty:
             return self._NO_ITEM
 

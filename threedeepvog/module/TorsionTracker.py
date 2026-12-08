@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
-import kornia.enhance as kornia_enhance
+from ..utils.clahe import equalize_clahe  # same output as kornia.enhance.equalize_clahe, one bincount per batch
 
 
 class TorsionTracker(threading.Thread):
@@ -388,7 +388,7 @@ class TorsionTracker(threading.Thread):
 
         # Contrast enhancement + robust normalization
         ROI_subimgs_batch = (iris_sampled_img_batch > 0.01).squeeze()
-        iris_sampled_img_batch = kornia_enhance.equalize_clahe(torch.nan_to_num(iris_sampled_img_batch, nan=0.0)).squeeze()
+        iris_sampled_img_batch = equalize_clahe(torch.nan_to_num(iris_sampled_img_batch, nan=0.0)).squeeze()
 
         if ROI_subimgs_batch.dim() == 2:
             ROI_subimgs_batch = ROI_subimgs_batch.unsqueeze(0)
@@ -562,9 +562,10 @@ class TorsionTracker(threading.Thread):
         torsion_val_frames = self.is_valid & success_batch
         torsion_val_update = good_coverage & good_pattern_brightness & no_blink
 
-        defalt_ix = np.where(torsion_val_frames)[0]
+        val_np = torsion_val_frames.cpu().numpy()   # plain tensors (no MONAI MetaTensor) cannot be handed to numpy on the GPU
+        defalt_ix = np.where(val_np)[0]
 
-        if np.any(torsion_val_frames):
+        if val_np.any():
             # Default template if none exists
             if not self.template_available:
                 ix = defalt_ix[0]

@@ -68,6 +68,7 @@ from .module.GazeTracker import GazeTracker
 from .module.TorsionTracker import TorsionTracker
 from .module.ParamsRender import ParamsRender
 from .module.ResultCollector import DiskWriter, OverlayWriter, FitVideoWriter, ResultRouter, merge_chunks
+from .utils.results import write_results
 # from .module.VideoWriter import FitVideoWriter
 # from fast_deepvog3D.validation.SegmentationAnalyzer import SegmentationAnalyzer
 
@@ -198,7 +199,7 @@ def main(args):
     # --- Analysis Loop ---
     def process_frame_batch(batch, frame_indices):
         frame_batch = {
-            'imgs': batch.clone().detach().to(args['device']),
+            'imgs': batch,   # fresh tensor per batch, already on the device
             'idxs': np.arange(frame_indices[0], frame_indices[1] + 1)
         }
         if args['is_parallel']:
@@ -228,43 +229,74 @@ def main(args):
             
 
     # --- Main Loop ---
-    img_batch = torch.zeros((args['batch_size'], args['vid_h'], args['vid_w']), dtype=torch.float32)
+    # A reader thread decodes, resizes and gray-converts the next batches while the stages work on the
+    # current one (cv2 releases the GIL). Pixels travel as uint8; the float [0,1] image is built on the
+    # device with a lookup table made by the very op the old per-frame code used (float().div_(255.0) on
+    # the CPU), so every pixel value is unchanged.
+    _use_cuda = str(args.get('device', 'cpu')).startswith('cuda')
+    u8_to_float = torch.arange(256, dtype=torch.uint8).float().div_(255.0).to(args['device'])
+    need_frames = bool(args.get('seg_video_flag'))      # BGR frames are only needed by the overlay video
+    prefetch_q = queue.Queue(maxsize=int(args.get('prefetch_batches', 4)))
+    stop_reader = threading.Event()
+
+    def _reader():
+        B_, n_total = int(args['batch_size']), int(args['max_frame'])
+        try:
+            for start in range(0, n_total, B_):
+                if stop_reader.is_set():
+                    break
+                n = min(B_, n_total - start)
+                gray = np.empty((n, args['vid_h'], args['vid_w']), dtype=np.uint8)
+                bgr = np.empty((n, args['vid_h'], args['vid_w'], 3), dtype=np.uint8) if need_frames else None
+                got = 0
+                for j in range(n):
+                    success, frame = args['vid_reader'].read()
+                    if not success:
+                        break
+                    # ---- resize to processing size (single pipeline) ----
+                    if (frame.shape[1] != args["vid_w"]) or (frame.shape[0] != args["vid_h"]):
+                        frame = cv2.resize(frame, (args["vid_w"], args["vid_h"]), interpolation=cv2.INTER_AREA)
+                    if bgr is not None:
+                        bgr[j] = frame
+                    gray[j] = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    got += 1
+                if got == 0:
+                    break
+                prefetch_q.put((start, start + got - 1, gray[:got], None if bgr is None else bgr[:got]))
+                if got < n:
+                    break
+        finally:
+            prefetch_q.put(None)
+
+    reader_thread = threading.Thread(target=_reader, name="Thread-VideoReader", daemon=True)
     progress_bar = tqdm(total=args['max_frame'], desc="Processing Frames", unit="frame")
     t00 = time.time()
-
-    frame_batch_list = []  # holds BGR frames for overlay video
-    for idx in range(args['max_frame']):
-        success, frame = args['vid_reader'].read()
-        if (not success):
+    reader_thread.start()
+    while True:
+        item = prefetch_q.get()
+        if item is None:
             break
+        start, idx, gray_u8, frames_bgr = item
+        valid_len = idx - start + 1
+        batch = u8_to_float[torch.from_numpy(gray_u8).to(args['device'], non_blocking=_use_cuda).long()]
+        progress_bar.update(valid_len)
 
-        # ---- resize to processing size (single pipeline) ----
-        if (frame.shape[1] != args["vid_w"]) or (frame.shape[0] != args["vid_h"]):
-            frame_bgr = cv2.resize(frame, (args["vid_w"], args["vid_h"]), interpolation=cv2.INTER_AREA)
-        else:
-            frame_bgr = frame
-        frame_batch_list.append(frame_bgr)
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        img_batch[idx % args["batch_size"]] = torch.from_numpy(gray).float().div_(255.0)
-        progress_bar.update(1)
+        # ---- send raw frames batch to collector (overlay video only) ----
+        if frames_bgr is not None:
+            threads['ques']['frame_out'].put((int(start), frames_bgr))   # bid = start index of the batch
 
-        if (idx + 1) % args['batch_size'] == 0 or idx == args['max_frame'] - 1:
-            valid_len = (idx % args['batch_size']) + 1
-
-            batch = img_batch if valid_len == args['batch_size'] else img_batch[:valid_len].clone()
-            start = idx + 1 - valid_len
-
-            # ---- send raw frames batch to collector ----
-            frames_np = np.stack(frame_batch_list[:valid_len], axis=0)  # (B,H,W,3) uint8
-            bid = int(start)  # start index of the batch (unique, monotonic)
-            threads['ques']['frame_out'].put((bid, frames_np))
-
-            frame_batch_list.clear()
-            process_frame_batch(batch, (start, idx))
-            if not(threads['ques']['feedback'].empty()):
-                if (threads['ques']['feedback'].get()):
-                    print(f"Early stopping at frame {idx + 1}")
-                    break
+        process_frame_batch(batch, (start, idx))
+        if not(threads['ques']['feedback'].empty()):
+            if (threads['ques']['feedback'].get()):
+                print(f"Early stopping at frame {idx + 1}")
+                break
+    stop_reader.set()
+    while reader_thread.is_alive():          # unblock a reader waiting on a full queue
+        try:
+            prefetch_q.get(timeout=0.05)
+        except queue.Empty:
+            pass
+    reader_thread.join()
 
     if args['is_parallel']:
         threads['ques']['model_inference'].put(None)
@@ -293,6 +325,8 @@ def main(args):
     if args['gaze_tracking_flag']:
         # if not params['is_fit']:
         join_and_log('gaze_tracker', label='gaze_tracker')
+        if args['fit_video_flag']:
+            join_and_log('params_render')   # renders the batches still queued, then stops fitted_frame_out
         # if args['viz_gaze']:
         #     for key in ['gaze_visualization', 'video_writer_gaze']:
         #         join_and_log(key, label=key)
@@ -319,7 +353,9 @@ def main(args):
     if overlay: overlay.join()
     if fit_writer: fit_writer.join()
 
-    merge_chunks(args["save_folder"], cleanup=True)    
+    merge_chunks(args["save_folder"], cleanup=True)
+    if args['mode'] == 'predict':
+        write_results(args["save_folder"], args["vid_fps"], args)   # results.csv, blinks.csv, summary.json
     t01 = time.time()
     print(f"Elapsed time total: {t01 - t00:0.2f} sec. (avg/frame: {(t01 - t00) / args['max_frame']:0.3f} sec = {args['max_frame'] / (t01 - t00):0.2f} fps.)")
     args['elapse_fps']['total'] = args['max_frame'] / (t01 - t00)
@@ -356,11 +392,10 @@ def run_3deepvog(active_args: dict):
     mode = active_args.get('mode', 'auto')
 
     if mode == 'fit':
-        args = fit_mode(args)
-        return args
+        return fit_mode(active_args)
 
     elif mode == 'predict':
-        return predict_mode(args)
+        return predict_mode(active_args)
 
     elif mode in ['auto', 'all']:
         print(f"{mode} model")
@@ -369,7 +404,7 @@ def run_3deepvog(active_args: dict):
         active_args['eyeball_path'] = eyeball_path
         predict_mode(active_args)
     else:
-        raise ValueError(f"Unknown mode 😭: {args['mode']}. Use 'fit', 'predict', 'auto', or 'all'.")
+        raise ValueError(f"Unknown mode: {mode!r}. Use 'fit', 'predict', 'auto', or 'all'.")
     
     # root = os.path.dirname(active_args['pred_vid'])
     # sample_vid_path = active_args['pred_vid']

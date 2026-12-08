@@ -106,10 +106,18 @@ class PostProcessing(threading.Thread):
         returns: (B,H,W,C) bool
         """
         device = seg_roi.device
-        kernel = torch.ones((k, k), device=device, dtype=torch.float32)
-
         x = seg_roi.permute(0, 3, 1, 2).float()  # (B,C,H,W)
 
+        if k % 2 == 1:
+            # opening with a k x k box = max-pool dilation / min-pool erosion (outside the image ignored, as
+            # kornia's geodesic border); identical to kornia.morphology.erosion/dilation with a ones kernel
+            p = k // 2
+            for _ in range(iters):
+                x = 1.0 - torch.nn.functional.max_pool2d(1.0 - x, kernel_size=k, stride=1, padding=p)
+                x = torch.nn.functional.max_pool2d(x, kernel_size=k, stride=1, padding=p)
+            return (x > 0.5).permute(0, 2, 3, 1)
+
+        kernel = torch.ones((k, k), device=device, dtype=torch.float32)
         # opening: erosion -> dilation (remove speckles)
         for _ in range(iters):
             x = kornia.morphology.erosion(x, kernel)

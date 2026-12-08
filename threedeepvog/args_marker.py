@@ -7,7 +7,7 @@ torsion tracking, and segmentation.
 
 Author: Jingkang Zhao
 Date: 19-01-2026
-Version: 2.0.0
+Version: 2.1.0
 """
 
 from pprint import pprint
@@ -149,6 +149,19 @@ def make_args():
             'threshold_confidence_pupil': 0.985,
             'threshold_confidence_iris': 0.985,
             'blink_threshold': 0.735,
+            'blink_baseline_s': 3.0,     # open-eye iris level = running median over this many seconds
+            'blink_min_depth': 0.08,     # a blink hides at least this fraction of the iris ...
+            'blink_depth_sigma': 6.0,    # ... and at least this many times the signal's frame-to-frame noise
+            'blink_gap_ms': 60.0,        # merge dips separated by <= this
+            'blink_min_ms': 80.0,        # a dip shorter than this is segmentation flicker, not a blink
+            'blink_max_ms': 1000.0,      # a closure longer than this is lost tracking, not a blink
+            'blink_lid_max': 0.97,       # ... and only when the lid covers the pupil: pupil fraction inside the eye opening < this
+            'blink_complete': 0.5,       # a blink is 'complete' when it hides at least this fraction of the iris
+
+            # --- Speed ---
+            'fast_inference': True,          # plain-tensor pre/post-processing around the network (same result)
+            'inference_precision': "fp32",   # "fp16": network ~2x faster, but iris ellipses move up to ~1 px
+            'prefetch_batches': 4,           # video reader thread decodes this many batches ahead
 
             # --- Camera Parameters ---
             'focal_length': 16.0,
@@ -298,7 +311,27 @@ def make_args():
                             help="Confidence threshold for valid iris detection")
 
         parser.add_argument('--blink_threshold', type=float, default=0.735,
-                            help="Threshold for detecting blinks")
+                            help="Threshold of the per-frame lid-overlap flag (pupil mask inside the sclera mask)")
+        parser.add_argument('--blink_baseline_s', type=float, default=3.0,
+                            help="Blink events: open-eye iris level = running median over this many seconds")
+        parser.add_argument('--blink_min_depth', type=float, default=0.08,
+                            help="Blink events: a blink hides at least this fraction of the iris")
+        parser.add_argument('--blink_depth_sigma', type=float, default=6.0,
+                            help="Blink events: ... and at least this many times the signal's frame-to-frame noise")
+        parser.add_argument('--blink_gap_ms', type=float, default=60.0,
+                            help="Blink events: merge dips separated by at most this many ms")
+        parser.add_argument('--blink_min_ms', type=float, default=80.0,
+                            help="Blink events: a dip shorter than this is segmentation flicker, not a blink")
+        parser.add_argument('--blink_max_ms', type=float, default=1000.0,
+                            help="Blink events: a closure longer than this is lost tracking, not a blink")
+        parser.add_argument('--blink_lid_max', type=float, default=0.97,
+                            help="Blink events: the lid must cover the pupil, i.e. pupil fraction inside the eye opening below this")
+        parser.add_argument('--blink_complete', type=float, default=0.5,
+                            help="Blink events: 'complete' when the deepest point hides at least this fraction of the iris")
+        parser.add_argument('--inference_precision', type=str, choices=["fp32", "fp16"], default="fp32",
+                            help="Segmentation network precision on CUDA (fp16: ~2x faster network, iris ellipses move up to ~1 px)")
+        parser.add_argument('--prefetch_batches', type=int, default=4,
+                            help="Number of batches the video reader thread decodes ahead")
 
         # --- Camera Parameters ---
         parser.add_argument('--focal_length', type=float, default=16.0,

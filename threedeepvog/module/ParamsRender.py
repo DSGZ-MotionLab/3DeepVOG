@@ -110,7 +110,18 @@ class ParamsRender(threading.Thread):
             ("eyeball_mesh_2d", self.color_map["eyeball_mesh"]),
             ("corneaball_mesh_2d", self.color_map["corneaball_mesh"]),
         ]
-        xy_mesh = {k: results.get(k) for k, _ in mesh_specs}  # hoist once
+        # Mesh points of the whole batch, prepared once: keep finite and not wildly exploded (Z~0 projection)
+        # points, clip before the int cast, round. Per frame only the row/column slicing is left.
+        xy_mesh = {}
+        for k, _ in mesh_specs:
+            xy = results.get(k)
+            if xy is None:
+                continue
+            xy = np.asarray(xy)
+            keep = np.isfinite(xy).all(-1) & (np.abs(np.nan_to_num(xy, nan=np.inf)) <= max(H, W) * 100).all(-1)
+            safe = np.where(keep[..., None], xy, 0.0)
+            safe = np.stack([np.clip(safe[..., 0], -W * 10, W * 10), np.clip(safe[..., 1], -H * 10, H * 10)], -1)
+            xy_mesh[k] = (np.rint(safe).astype(np.int32), keep)
 
         # ---- helpers ----
         def draw_point(img, xy, color, r):
@@ -161,29 +172,23 @@ class ParamsRender(threading.Thread):
 
             # ---- meshes (draw full row/col polylines; keep ordering to avoid “wrong connections”) ----
             for mesh_key, color in mesh_specs:
-                xy = xy_mesh.get(mesh_key)
-                if xy is None:
+                if mesh_key not in xy_mesh:
                     continue
-
-                x = xy[ix, :, :, 0]
-                y = xy[ix, :, :, 1]
+                pts_b, keep_b = xy_mesh[mesh_key]
+                pts, keep = pts_b[ix], keep_b[ix]
 
                 # IMPORTANT: mesh is Hm x Wm; iterate safely even if Hm != Wm (e.g. 26x25 when limbus theta inserted)
-                Hm, Wm = x.shape
-                n_use = min(nn, Hm, Wm)
-
+                # rows and columns interleaved (row i, column i), finite points only, ONE polylines call per mesh
+                # (OpenCV draws the polylines of a call one after the other: same pixels as one call per line)
+                n_use = min(nn, *keep.shape)
+                lines = []
                 for i in range(n_use):
-                    for pts in (np.column_stack((x[i], y[i])), np.column_stack((x[:, i], y[:, i]))):
-                        # keep only finite and not wildly exploded coordinates (Z≈0 projection)
-                        pts = pts[
-                            np.isfinite(pts).all(axis=1)
-                            & np.all(np.abs(pts) <= max(H, W) * 100, axis=1)
-                        ]
-                        if pts.shape[0] > 1:
-                            # Clip before cast avoids int overflow / invalid cast warnings
-                            pts[:, 0] = np.clip(pts[:, 0], -W * 10, W * 10)
-                            pts[:, 1] = np.clip(pts[:, 1], -H * 10, H * 10)
-                            cv2.polylines(img, [np.rint(pts).astype(np.int32)], False, color, t, lineType=cv2.LINE_AA)
+                    for p, k in ((pts[i], keep[i]), (pts[:, i], keep[:, i])):
+                        p = p[k]
+                        if p.shape[0] > 1:
+                            lines.append(p)
+                if lines:
+                    cv2.polylines(img, lines, False, color, t, lineType=cv2.LINE_AA)
 
             # ---- keypoints ----
             draw_point(img, results["c_eye2d"][ix], self.color_map["c_eye"], t + 2)

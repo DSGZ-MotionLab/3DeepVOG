@@ -6,7 +6,10 @@ import cv2
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from pye3d.detector_3d import CameraModel, Detector3D, DetectorMode
+from pye3d.detector_3d import CameraModel, Detector3D, DetectorMode, Prediction
+from pye3d.geometry.primitives import Ellipse
+from pye3d.geometry.projections import unproject_ellipse
+from pye3d.observation import Observation
 from ..utils.cart2sph import cart2sph_batch_PL
 from ..utils.read_and_save import save_json
 from ..utils.transformation import PL2normDict_batch, circle2ellipse
@@ -19,6 +22,38 @@ which is implemented in numpy, sequential computation
 conic projection have to use np.roots which is not supported by pytorch and cannot be used in GPU
 this might be a bottleneck for the speed of the algorithm
 '''
+
+class _LeanObservation(Observation):
+    """pye3d Observation without the sphere-centre-estimation matrices (aux_2d / aux_3d / gaze lines).
+    Same ellipse unprojection and confidence; only used for prediction with a frozen model."""
+
+    def __init__(self, ellipse, confidence, timestamp, focal_length):
+        self.ellipse = ellipse
+        self.confidence_2d = confidence
+        self.confidence = 0.0
+        self.timestamp = timestamp
+        self.circle_3d_pair = None
+        self.gaze_3d_pair = None
+        self.gaze_2d = None
+        self.aux_2d = None
+        self.aux_3d = None
+        self.invalid = True
+        circle_3d_pair = unproject_ellipse(ellipse, focal_length)
+        if not circle_3d_pair:
+            return
+        self.invalid = False
+        self.confidence = self.confidence_2d
+        self.circle_3d_pair = circle_3d_pair
+
+
+def _lean_observation(det, pupil_datum: dict) -> _LeanObservation:
+    """Detector3D._extract_observation() with the lean Observation."""
+    width, height = det.camera.resolution
+    el = pupil_datum["ellipse"]
+    center = (el["center"][0] - width / 2, el["center"][1] - height / 2)
+    ellipse = Ellipse(center, el["axes"][0] / 2.0, el["axes"][1] / 2.0, (el["angle"] - 90.0) * np.pi / 180.0)
+    return _LeanObservation(ellipse, pupil_datum["confidence"], pupil_datum["timestamp"], det.camera.focal_length)
+
 
 class GazeTracker(threading.Thread):
     def __init__(self, threads, args, daemon=False, use_queue=True):
@@ -86,8 +121,9 @@ class GazeTracker(threading.Thread):
             self.detector_3d = Detector3D(camera=self.camera, long_term_mode=DetectorMode.blocking)
             self.detector_3d.is_long_term_model_frozen = False
             self.frozen_count = 0
-            self.frozen_min_frame = min(int(self.args['vid_nr_frames']/5), 1000)
-            self.frozen_max_frame = int(self.args['vid_nr_frames'])
+            n_frames = int(min(self.args['vid_nr_frames'], self.args.get('max_frame') or self.args['vid_nr_frames']))
+            self.frozen_min_frame = min(int(n_frames/5), 1000)
+            self.frozen_max_frame = n_frames   # frames actually processed (max_frame), not the video length
             self.frozen_count_thr = 80
 
         if self.args['mode'] == 'predict':
@@ -98,6 +134,12 @@ class GazeTracker(threading.Thread):
                 self.c_eye = eyeball_info.loc[0, ['eye_centre_x', 'eye_centre_y', 'eye_centre_z']].values
                 self.r_eye = eyeball_info.loc[0, 'aver_eye_radius']
                 self.best_dice = eyeball_info.loc[0, 'best_dice']
+                # load the fitted eyeball model before the first frame (it used to be loaded after the first usable
+                # frame, which was therefore computed with pye3d's default model: an outlier at the start of a video)
+                self.detector_3d.long_term_model.sphere_center = self.c_eye
+                self.detector_3d.is_long_term_model_frozen = True
+                self.detector_3d.long_term_model.corrected_sphere_center = \
+                    self.detector_3d.long_term_model.refractionizer.correct_sphere_center(np.asarray([[*self.c_eye]]))[0]
 
     #from pupil_src/shared_modules/methods.py
     def normalize(self, pos, size, flip_y=False) -> float:
@@ -114,6 +156,27 @@ class GazeTracker(threading.Thread):
             "confidence": els['confidence'][ix],
             "timestamp": timestamp,
         }
+
+    def _pl_detect_frozen(self, pupil_dict, thr_swirski):
+        """pye3d Detector3D.update_and_detect() for a FROZEN long-term model and a confident, unprojectable
+        observation, without the work that cannot change the result: the model-estimation storages are
+        only read by sphere-centre estimation (never run for a frozen model); the Kalman filter is advanced
+        exactly like pye3d does. Returns the pye3d result dict, or None when the general path is needed
+        (low confidence, unprojectable ellipse). Bit-identical to update_and_detect on the same input."""
+        det = self.detector_3d
+        obs = _lean_observation(det, pupil_dict)
+        if obs.invalid or obs.confidence <= thr_swirski:
+            return None
+        det.kalman_filter.predict(obs.timestamp)
+        ltm = det.long_term_model
+        circle = ltm.predict_pupil_circle(obs)
+        if obs.confidence > det._settings["threshold_kalman"]:
+            det._correct_kalman_filter(circle)
+        pred_uncorrected = Prediction(ltm.sphere_center, circle)
+        corrected = ltm.apply_refraction_correction(circle)
+        pred_corrected = Prediction(ltm.corrected_sphere_center, corrected)
+        return det._prepare_result(obs, prediction_uncorrected=pred_uncorrected,
+                                   prediction_corrected=pred_corrected)
 
     #from pupil_src/shared_modules/pupil_detector_plugins/detector_base_plugin.py
     def create_summarize_dict(self, norm_pos, diameter, confidence, timestamp) -> dict:
@@ -185,9 +248,11 @@ class GazeTracker(threading.Thread):
             grayscale_array_batch_np = grayscale_tensor.byte().numpy()  # Convert to byte (uint8), required by pupilab function
             # df_el = pd.DataFrame(frame_batch['ellipses'])
             els = {key: value.cpu().numpy() for key, value in el_use.items() if isinstance(value, torch.Tensor)}
+            valid_np = frame_batch['is_valid'].cpu().numpy().astype(bool)   # one transfer per batch, not a sync per frame
+            blink_np = frame_batch['blink'].cpu().numpy().astype(bool)
 
             for ix in range(self.batch_size):
-                if (frame_batch['is_valid'][ix]) and not(frame_batch['blink'][ix]):
+                if valid_np[ix] and not blink_np[ix]:
                     grayscale_array_np = grayscale_array_batch_np[ix]
                     timestamp = frame_batch['idxs'][ix].item() / self.args['vid_fps']
                     pupil_dict = self.create_pupil_dict(els, ix, timestamp)
@@ -221,7 +286,8 @@ class GazeTracker(threading.Thread):
         time01 = time.time()
         self.elapsed_time += (time01 - time00) 
         
-        if (self.frame_counter == self.args['vid_nr_frames']-1) or self.early_stop:
+        # save at the last processed frame (with max_frame < video length the old test never fired: no model saved)
+        if (self.frame_counter == getattr(self, 'frozen_max_frame', self.args['vid_nr_frames']) - 1) or self.early_stop:
             time00 = time.time()
             if (self.eyeball_model == 'simple') or (self.eyeball_model == 'LeGrand'):
                 pass
@@ -241,9 +307,14 @@ class GazeTracker(threading.Thread):
 
         elif self.eyeball_model == 'PL':
             # Convert to grayscale and scale on CPU
-            frames_np = (frame_batch['imgs'].cpu().numpy()*255).astype(np.uint8)  # Convert to byte (uint8), required by pupilab function
+            # (float32 * 255, truncated to uint8: same values as the old host-side conversion, 4x less transfer)
+            frames_np = (frame_batch['imgs'] * 255).to(torch.uint8).cpu().numpy()  # uint8, required by pupilab function
             # df_el = pd.DataFrame(frame_batch['ellipses'])
             els = {key: value.cpu().numpy() for key, value in el_use.items() if isinstance(value, torch.Tensor)}
+            # one host transfer per batch (a bool(tensor[ix]) per frame forces a GPU sync per frame)
+            valid_np = frame_batch["is_valid"].cpu().numpy().astype(bool)
+            blink_np = frame_batch["blink"].cpu().numpy().astype(bool)
+            thr_swirski = self.detector_3d._settings["threshold_swirski"]
             results_3d = []
             for ix in range(self.batch_size):
                 frame_np = frames_np[ix]
@@ -257,7 +328,7 @@ class GazeTracker(threading.Thread):
                 th = els["radian"][ix]
                 conf = els["confidence"][ix]
                 # ---- HARD FILTER ----
-                if (not bool(frame_batch["is_valid"][ix])) or bool(frame_batch["blink"][ix]):
+                if (not valid_np[ix]) or blink_np[ix]:
                     results_3d.append(result_3d)
                     self.frame_counter += 1
                     continue
@@ -268,16 +339,12 @@ class GazeTracker(threading.Thread):
                     continue
                 else:
                     pupil_dict = self.create_pupil_dict(els, ix, tp)
-                    result_3d = self.detector_3d.update_and_detect(pupil_dict, frame_np, apply_refraction_correction = True)
-                    
-                    if self.frame_counter == -1:
-                        # self.detector_3d.long_term_model.corrected_sphere_center = self.eye_centre
-                        self.detector_3d.long_term_model.sphere_center = self.c_eye
-                        self.detector_3d.is_long_term_model_frozen = True
-                        self.detector_3d.long_term_model.corrected_sphere_center = \
-                            self.detector_3d.long_term_model.refractionizer.correct_sphere_center(
-                            np.asarray([[*self.c_eye]]))[0]
-                        
+                    result_3d = None
+                    if self.detector_3d.is_long_term_model_frozen:
+                        result_3d = self._pl_detect_frozen(pupil_dict, thr_swirski)
+                    if result_3d is None:   # model not frozen yet, low confidence, or unprojectable ellipse
+                        result_3d = self.detector_3d.update_and_detect(pupil_dict, frame_np, apply_refraction_correction = True)
+
                     norm_3d = self.normalize(result_3d["location"], (self.args['vid_w'], self.args['vid_h']), flip_y=True)
                     result_3d.update(self.create_summarize_dict(
                         norm_pos=norm_3d,
@@ -347,9 +414,11 @@ class GazeTracker(threading.Thread):
                 if self.args.get('torsion_tracking_flag'):
                     if self.args.get('torsion_geometric_correction_type') == '3D':
                         self.threads['ques']['torsion_tracking'].put(None)
-                else:
-                    if self.args.get("fit_video_flag", False):
-                        self.threads['ques']['fitted_frame_out'].put(None)
+                # Tell the renderer to finish ITS queue and then close the fit video (it forwards the stop to
+                # fitted_frame_out). Closing fitted_frame_out from here or from main instead dropped the batches
+                # still waiting in the render queue (the last ~4 batches once the upstream stages got fast).
+                if self.args.get("fit_video_flag", False):
+                    self.threads['ques']['params_rendering'].put(None)
                 break
 
             if not self.early_stop:
